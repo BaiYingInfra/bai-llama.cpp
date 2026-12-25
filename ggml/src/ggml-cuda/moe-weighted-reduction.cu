@@ -2,6 +2,19 @@
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
+static const bool baiinf_parity_reduction = []() {
+    const char * value = std::getenv("BAIINF_PARITY_REDUCTION");
+#if defined(__linux__) && defined(GGML_USE_HIP)
+    if (!value) { return true; }
+#endif
+    if (!value || std::strcmp(value, "0") == 0) { return false; }
+    if (std::strcmp(value, "1") == 0) { return true; }
+    GGML_ABORT("BAIINF_PARITY_REDUCTION must be 0 or 1, got '%s'", value);
+}();
+
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
 template <typename T>
 static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
@@ -9,9 +22,10 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
                                               const float * __restrict__ weights,
                                               T *           __restrict__ dst,
                                               const int64_t n_embd,
-                                              const int     n_expert_used) {
-    const int64_t token = blockIdx.x;
-    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+                                              const int     n_expert_used,
+                                              const bool    columns_first) {
+    const int64_t token = columns_first ? blockIdx.y : blockIdx.x;
+    const int64_t col   = (int64_t) (columns_first ? blockIdx.x : blockIdx.y) * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
         return;
     }
@@ -36,11 +50,13 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           int64_t       n_embd,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
+                                          bool          columns_first,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
-    const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
+    const int64_t n_col_blocks = (n_embd + threads - 1) / threads;
+    const dim3 blocks(columns_first ? n_col_blocks : n_tokens, columns_first ? n_tokens : n_col_blocks, 1);
     moe_weighted_reduction<T>
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, columns_first);
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
@@ -62,13 +78,31 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
 
+    bool columns_first = false;
+#if defined(GGML_USE_HIP)
+#if defined(__linux__)
+    constexpr int64_t max_tokens = 2048;
+#else
+    constexpr int64_t max_tokens = 1024;
+#endif
+    columns_first = baiinf_parity_reduction && experts->type == GGML_TYPE_F32 &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+        experts->ne[0] == 2048 && (experts->ne[1] == 8 || experts->ne[1] == 16) && experts->ne[2] >= 33 &&
+        experts->ne[2] <= max_tokens && experts->ne[3] == 1 &&
+        weights->ne[0] == 1 && weights->ne[1] == experts->ne[1] && weights->ne[2] == experts->ne[2] && weights->ne[3] == 1 &&
+        (!expert_scale || ggml_are_same_shape(expert_scale, weights)) &&
+        dst->ne[0] == 2048 && dst->ne[1] == experts->ne[2] && dst->ne[2] == 1 && dst->ne[3] == 1;
+#else
+    GGML_UNUSED(baiinf_parity_reduction);
+#endif
+
     const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
     if (experts->type == GGML_TYPE_BF16) {
         launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
-                                      (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+                                      (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, columns_first, stream);
     } else {
         launch_moe_weighted_reduction((const float *) experts->data, expert_scale_d, (const float *) weights->data,
-                                      (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+                                      (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, columns_first, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
