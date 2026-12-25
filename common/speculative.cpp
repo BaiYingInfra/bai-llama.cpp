@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -1019,6 +1020,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // when positive (for non-SWA DSpark drafts), keep only a trailing local KV window in ctx_dft
+    // to prevent long-context attention dilution and draft KV scan bloat while target verification remains full-context lossless
+    int32_t draft_kv_window = 0;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1093,6 +1098,12 @@ protected:
             if (is_swa_bounded) {
                 GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+            } else if (n_swa_dft == 0 && this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+                const char * env_win = std::getenv("LLAMA_DSPARK_DRAFT_KV_WINDOW");
+                draft_kv_window = env_win ? std::atoi(env_win) : 4096;
+                if (draft_kv_window > 0) {
+                    LOG_INF("%s: - draft_kv_window=%d (lossless local draft KV window)\n", __func__, draft_kv_window);
+                }
             }
         }
 
@@ -1272,6 +1283,20 @@ public:
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            } else if (draft_kv_window > 0) {
+                const llama_pos pos_max   = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                const llama_pos keep_from = pos_max - draft_kv_window + 1;
+                if (keep_from > 0) {
+                    const llama_pos p_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
+                    // Evict in >=512-token chunks so draft KV cells stay compact without per-token churn.
+                    if (p_min >= 0 && p_min + 512 <= keep_from) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, 0, keep_from);
+                    }
+                    while (start_offset < n_rows &&
+                            batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0] < keep_from) {
+                        ++start_offset;
                     }
                 }
             }

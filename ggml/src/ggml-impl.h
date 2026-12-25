@@ -842,12 +842,12 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
                                           const enum ggml_op *       ops,
                                           const int *                outputs,
                                           int                        num_outputs) {
-    GGML_ASSERT(count < 32);
+    GGML_ASSERT(count < 64);
     if (node_idx + count > cgraph->n_nodes) {
         return false;
     }
 
-    int idxs[32];
+    int idxs[64];
 
     for (int i = 0; i < count; ++i) {
         idxs[i] = node_idx + i;
