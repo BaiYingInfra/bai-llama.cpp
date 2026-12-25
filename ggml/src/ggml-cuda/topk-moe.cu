@@ -337,12 +337,34 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     if (config.with_norm) {
-        wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
-        const float inv_sum = 1.0f / wt_sum;
+        if constexpr (n_experts == 160) {
+            if (n_expert_used <= warp_size) {
+                // sum in selection order to match the unfused sum_rows order
+                float sum = 0.0f;
+                for (int k = 0; k < n_expert_used; ++k) {
+                    const float v = ggml_cuda_shfl(output_weights[0], k, warp_size);
+                    sum = __fadd_rn(sum, v);
+                }
+                wt_sum = max(sum, clamp_val) + config.norm_bias;
+                for (int i = 0; i < experts_per_thread; i++) {
+                    output_weights[i] = output_weights[i] / wt_sum;
+                }
+            } else {
+                wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
+                wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
+                const float inv_sum = 1.0f / wt_sum;
+                for (int i = 0; i < experts_per_thread; i++) {
+                    output_weights[i] *= inv_sum;
+                }
+            }
+        } else {
+            wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
+            wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
+            const float inv_sum = 1.0f / wt_sum;
 
-        for (int i = 0; i < experts_per_thread; i++) {
-            output_weights[i] *= inv_sum;
+            for (int i = 0; i < experts_per_thread; i++) {
+                output_weights[i] *= inv_sum;
+            }
         }
     }
 

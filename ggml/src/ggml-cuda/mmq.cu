@@ -6,6 +6,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -274,6 +275,17 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        // MiniCPM5-15B-A2.5B MoE on gfx1151: 160 experts, top-16, Q4_K/Q6_K weights
+        if (ids && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && ne02 == 160 && ids->ne[0] == 16 &&
+                (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K)) {
+            const char * tile_env = getenv("BAIINF_MINICPM5_MMQ_TILE");
+            const int    tile     = (tile_env && atoi(tile_env) > 0) ? atoi(tile_env) : 64;
+            const auto   config   = ggml_cuda_mmq_get_config(src0->type, tile, fallback, cc, prec_src1);
+            if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                J_best        = tile;
+                nthreads_best = config.nthreads;
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 

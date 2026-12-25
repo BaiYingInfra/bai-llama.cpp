@@ -16,7 +16,7 @@ static const bool baiinf_parity_reduction = []() {
 }();
 
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
-template <typename T>
+template <typename T, bool minicpm5_rounding>
 static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
                                               const float * __restrict__ expert_scale,
                                               const float * __restrict__ weights,
@@ -32,12 +32,32 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
 
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
+    float          sum;
+    if constexpr (minicpm5_rounding) {
+        // separate roundings keep the result bit-identical to the unfused mul + add chain
+        float v0 = ggml_cuda_cast<float>(experts[first_row * n_embd + col]);
+        if (expert_scale != nullptr) {
+            v0 = __fmul_rn(v0, first_scale);
+        }
+        sum = __fmul_rn(v0, weights[first_row]);
 
-    for (int expert = 1; expert < n_expert_used; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
+        for (int expert = 1; expert < n_expert_used; ++expert) {
+            const uint64_t row   = first_row + expert;
+            const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+            float         v     = ggml_cuda_cast<float>(experts[row * n_embd + col]);
+            if (expert_scale != nullptr) {
+                v = __fmul_rn(v, scale);
+            }
+            sum = __fadd_rn(sum, __fmul_rn(v, weights[row]));
+        }
+    } else {
+        sum = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
+
+        for (int expert = 1; expert < n_expert_used; ++expert) {
+            const uint64_t row   = first_row + expert;
+            const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+            sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
+        }
     }
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
@@ -55,8 +75,13 @@ static void launch_moe_weighted_reduction(const T *     experts,
     constexpr int threads = 256;
     const int64_t n_col_blocks = (n_embd + threads - 1) / threads;
     const dim3 blocks(columns_first ? n_col_blocks : n_tokens, columns_first ? n_tokens : n_col_blocks, 1);
-    moe_weighted_reduction<T>
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, columns_first);
+    if (n_expert_used == 16) {
+        moe_weighted_reduction<T, true>
+            <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, columns_first);
+    } else {
+        moe_weighted_reduction<T, false>
+            <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, columns_first);
+    }
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
