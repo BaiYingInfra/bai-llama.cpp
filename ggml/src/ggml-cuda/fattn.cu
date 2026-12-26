@@ -10,6 +10,7 @@
 #include "fattn.cuh"
 #ifdef GGML_USE_HIP
 #include "fattn-hip-gqa16.cuh"
+#include "fattn-prefill-rdna3.cuh"
 #endif
 
 template <int ncols1>
@@ -1259,6 +1260,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ((uintptr_t)dst->src[1]->data & 15) == 0 &&
         ((uintptr_t)dst->src[2]->data & 15) == 0) {
         ggml_cuda_flash_attn_hip_gqa16_dual_head(ctx, dst);
+        return;
+    }
+    if (ggml_cuda_flash_attn_ext_prefill_rdna3_applies(ggml_cuda_get_device(), dst)) {
+        ggml_cuda_flash_attn_ext_prefill_rdna3(ctx, dst);
         return;
     }
 #endif
