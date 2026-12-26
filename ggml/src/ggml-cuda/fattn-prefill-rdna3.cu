@@ -1,5 +1,5 @@
-// Attention for head size 128, GQA 16, on RDNA3 WMMA (gfx1100/gfx1151), over q8_0 K and V: prefill only (>=192 tokens).
-// Ported from stew675/llama-cpp-rdna-boosts PR #646 (bsp2020); decode/verify stay on the existing path.
+// Attention for head size 128, GQA 16, on RDNA3 WMMA (gfx1100/gfx1151), over q8_0 K and V: prefill (>=192) + decode/verify (<=8).
+// Ported from stew675/llama-cpp-rdna-boosts PR #646 (bsp2020); decode/verify arm prototype (GGML_CUDA_DEC_ATTN_RDNA3=0 kills it).
 //
 // Same idea as fattn-prefill-rdna4.cu (the score product is transposed, S^T = K Q^T, so that the softmax result is
 // already laid out for O^T += V^T P^T), with the gfx11 operand layout and a simpler row grouping:
@@ -23,6 +23,7 @@
 // per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
 
 #include "fattn-prefill-rdna3.cuh"
+#include "fattn-common.cuh"
 #include "common-reduce.cuh"
 #include "common-launch.cuh"
 #include "ggml-impl.h"
@@ -252,8 +253,13 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
         p3_store<NT>(raw, tid, Kt, k_nb1, Vt, v_nb1, sK, sV);
         // the keys of the tile this wave's token sees
         bool see;
+        float mbias = 0.0f; // log2-unit finite mask bias of this lane's key (packed f16 mask)
         if constexpr (PACKED) {
-            see = live && mrow[kv0 + lane] != 0xFC00u; // -inf
+            const uint16_t mv = mrow[kv0 + lane];
+            see = live && mv != 0xFC00u; // -inf
+            if (see) {
+                mbias = (float) (*reinterpret_cast<const _Float16 *>(&mv)) * 1.4426950408889634f;
+            }
         } else {
             const int pos = cell_pos[kv0 + lane];
             see = pos >= lo && pos <= hi;
@@ -290,7 +296,8 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
             float mx = -INFINITY;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                s[e] = (sub >> (2 * e + h)) & 1u ? s[e] : -INFINITY;
+                const float b = __shfl(mbias, mt * 16 + 2 * e + h, 32);
+                s[e] = (sub >> (2 * e + h)) & 1u ? s[e] + b : -INFINITY;
                 mx   = fmaxf(mx, s[e]);
             }
             mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
@@ -393,6 +400,10 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml
         const char * e = getenv("GGML_CUDA_PP_ATTN_RDNA3");
         return e == nullptr || atoi(e) != 0;
     }();
+    static const bool decode = [] {
+        const char * e = getenv("GGML_CUDA_DEC_ATTN_RDNA3");
+        return e == nullptr || atoi(e) != 0;
+    }();
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) {
         return false;
     }
@@ -434,7 +445,7 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml
         V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] || K->ne[3] != n_stream || V->ne[3] != n_stream) {
         return false;
     }
-    if (Q->ne[1] < P3_MINQ) {
+    if (!(Q->ne[1] >= P3_MINQ || (decode && Q->ne[1] <= P3_MAXQ_DEC && K->ne[1] >= 2 * P3_TILE))) {
         return false;
     }
     if (K->ne[1] == 0 || K->ne[1] % P3_TILE != 0 || K->ne[1] > INT32_MAX / 2 || Q->ne[1] > INT32_MAX / 2) {
@@ -478,7 +489,29 @@ static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float 
     launch(p3_attn<NW, WAVES_PER_EU, true, SPLIT>);
 }
 
+// Decode/verify (1..8 tokens): keys split into parts, one block per part/KV head/4 tokens; the generic combine kernel
+// adds the parts up. Fixed stride cap 96 with active prefix min(n_tiles,96) so the partition does not move with query width.
+static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int n_tiles = (int) (dst->src[1]->ne[1] / P3_TILE);
+    const int n_parts = std::min(n_tiles, 96);
+
+    ggml_cuda_pool_alloc<float>  parts(ctx.pool(), (size_t) n_parts * ggml_nelements(dst));
+    ggml_cuda_pool_alloc<float2> meta (ctx.pool(), (size_t) n_parts * ggml_nrows(dst));
+    p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts);
+
+    const dim3 grid_combine((unsigned) dst->ne[1], (unsigned) dst->ne[2], (unsigned) dst->ne[3]);
+    const dim3 block_combine(P3_D, 1, 1);
+    const size_t shmem_combine = (size_t) n_parts * sizeof(float2);
+    const ggml_cuda_kernel_launch_params lp_combine(grid_combine, block_combine, shmem_combine, ctx.stream());
+    launch_fattn_combine_results<P3_D>(lp_combine, parts.ptr, meta.ptr, (float *) dst->data, n_parts);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_flash_attn_ext_prefill_rdna3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->ne[1] <= P3_MAXQ_DEC) {
+        p3_decode(ctx, dst);
+        return;
+    }
     // Six waves fit a SIMD, so a WGP holds two blocks of 12 or three of 8: 12 shares a tile among more tokens, 8 fills the
     // last round better once there are several.
     if (dst->src[0]->ne[1] <= 1152) {
