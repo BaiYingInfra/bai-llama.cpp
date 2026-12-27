@@ -265,6 +265,7 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
             see = pos >= lo && pos <= hi;
         }
         const uint32_t vis = (uint32_t) ggml_cuda_ballot(see);
+        const bool has_bias = __any(mbias != 0.0f); // wave-uniform: any key in this tile carries a finite mask bias
         p3_lds_barrier();
         // the next tile's loads are in flight during this tile's math
         if (kv0 + kv_step < n_kv) {
@@ -294,11 +295,19 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
                 }
             }
             float mx = -INFINITY;
+            if (sub == 0xFFFFu && !has_bias) {
+                // full-visible no-bias tile: every score is kept as-is (s[e]+0), skip the mask/bias shuffle
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const float b = __shfl(mbias, mt * 16 + 2 * e + h, 32);
-                s[e] = (sub >> (2 * e + h)) & 1u ? s[e] + b : -INFINITY;
-                mx   = fmaxf(mx, s[e]);
+                for (int e = 0; e < 8; ++e) {
+                    mx = fmaxf(mx, s[e]);
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float b = __shfl(mbias, mt * 16 + 2 * e + h, 32);
+                    s[e] = (sub >> (2 * e + h)) & 1u ? s[e] + b : -INFINITY;
+                    mx   = fmaxf(mx, s[e]);
+                }
             }
             mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
 
