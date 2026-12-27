@@ -489,15 +489,33 @@ static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float 
     launch(p3_attn<NW, WAVES_PER_EU, true, SPLIT>);
 }
 
-// Decode/verify (1..8 tokens): keys split into parts, one block per part/KV head/4 tokens; the generic combine kernel
-// adds the parts up. Fixed stride cap 96 with active prefix min(n_tiles,96) so the partition does not move with query width.
+// Decode/verify (1..8 tokens): keys split into parts, one block per part/KV head/NW tokens; the generic combine kernel
+// adds the parts up. Part count adapts to the concurrent stream count, not the query width, so single-stream is unchanged.
 static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const int n_tiles = (int) (dst->src[1]->ne[1] / P3_TILE);
-    const int n_parts = std::min(n_tiles, 96);
+    const int n_tiles  = (int) (dst->src[1]->ne[1] / P3_TILE);
+    const int n_stream = (int) dst->src[0]->ne[3];
+    const int n_q      = (int) dst->src[0]->ne[1];
+    // Split-K fills the device for a single stream, but with many concurrent streams the parts temporary
+    // traffic dominates bandwidth, so collapse to one part and write directly. n_q<=4 keeps NW=4; n_q=5..8
+    // uses NW=8 so one block covers the verify width and the KV is read once instead of twice.
+    const int n_parts = std::min(n_tiles, std::max(1, 96 / n_stream));
+
+    if (n_parts == 1) {
+        if (n_q <= 4) {
+            p3_launch<4, 6, false>(ctx, dst, (float *) dst->data, nullptr, 1);
+        } else {
+            p3_launch<8, 6, false>(ctx, dst, (float *) dst->data, nullptr, 1);
+        }
+        return;
+    }
 
     ggml_cuda_pool_alloc<float>  parts(ctx.pool(), (size_t) n_parts * ggml_nelements(dst));
     ggml_cuda_pool_alloc<float2> meta (ctx.pool(), (size_t) n_parts * ggml_nrows(dst));
-    p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts);
+    if (n_q <= 4) {
+        p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts);
+    } else {
+        p3_launch<8, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts);
+    }
 
     const dim3 grid_combine((unsigned) dst->ne[1], (unsigned) dst->ne[2], (unsigned) dst->ne[3]);
     const dim3 block_combine(P3_D, 1, 1);

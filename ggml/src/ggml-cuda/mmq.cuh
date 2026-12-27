@@ -488,7 +488,8 @@ static __global__ void mul_mat_q(
 #if defined(__gfx1151__)
         // J32/J80 share the J112 I64/128-thread geometry, so the shorter tile reuses this block's shared memory:
         // tile_y starts at base+J_short and only clobbers ids_dst_shared[J_short..], write-back reads [0..valid).
-        if constexpr (type == GGML_TYPE_Q4_K && J == 112 && has_fusion && !fallback) {
+        // Only the SWIGLU-specialized fused instance gets the tail tiers; the generic GLU switch would bloat per tier.
+        if constexpr (type == GGML_TYPE_Q4_K && J == 112 && has_fusion && !fallback && fixed_swiglu) {
             const int valid = col_high - col_low;
             if (valid <= 32) {
                 mul_mat_q_process_tile<type, 32, fallback, fixup, prec_src1, has_fusion, fixed_swiglu>
