@@ -1024,6 +1024,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // to prevent long-context attention dilution and draft KV scan bloat while target verification remains full-context lossless
     int32_t draft_kv_window = 0;
 
+    // when positive, retain the first draft_n_sink positions (BOS / system prompt) as attention sinks
+    // while the trailing window slides; ref: StreamingLLM (arXiv:2309.17453)
+    int32_t draft_n_sink = 0;
+    std::vector<llama_pos> draft_evicted_until;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1103,6 +1108,15 @@ protected:
                 draft_kv_window = env_win ? std::atoi(env_win) : 4096;
                 if (draft_kv_window > 0) {
                     LOG_INF("%s: - draft_kv_window=%d (lossless local draft KV window)\n", __func__, draft_kv_window);
+                    const char * env_sink = std::getenv("LLAMA_DSPARK_N_SINK");
+                    // default 16 retains the BOS/system anchor and recovers mid-range draft acceptance;
+                    // 16 tokens capture the full benefit, 0 disables sinks
+                    draft_n_sink = env_sink ? std::atoi(env_sink) : 16;
+                    if (draft_n_sink > 0) {
+                        draft_n_sink = std::min(draft_n_sink, draft_kv_window);
+                        draft_evicted_until.assign(n_seq, 0);
+                        LOG_INF("%s: - draft_n_sink=%d (attention sinks retained)\n", __func__, draft_n_sink);
+                    }
                 }
             }
         }
@@ -1289,10 +1303,23 @@ public:
                 const llama_pos pos_max   = batch_in.tokens[i_batch_end[seq_id]].pos[0];
                 const llama_pos keep_from = pos_max - draft_kv_window + 1;
                 if (keep_from > 0) {
-                    const llama_pos p_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
-                    // Evict in >=512-token chunks so draft KV cells stay compact without per-token churn.
-                    if (p_min >= 0 && p_min + 512 <= keep_from) {
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, 0, keep_from);
+                    if (draft_n_sink > 0) {
+                        // Attention sinks: keep [0, n_sink), evict [n_sink, keep_from) in >=512-token chunks.
+                        // keep_from grows monotonically within a sequence; a smaller value means the draft KV
+                        // was cleared for a new request, so drop the stale eviction watermark.
+                        if (draft_evicted_until[seq_id] > keep_from) {
+                            draft_evicted_until[seq_id] = 0;
+                        }
+                        if (keep_from - draft_evicted_until[seq_id] >= 512) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, draft_n_sink, keep_from);
+                            draft_evicted_until[seq_id] = keep_from;
+                        }
+                    } else {
+                        const llama_pos p_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
+                        // Evict in >=512-token chunks so draft KV cells stay compact without per-token churn.
+                        if (p_min >= 0 && p_min + 512 <= keep_from) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, 0, keep_from);
+                        }
                     }
                     while (start_offset < n_rows &&
                             batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0] < keep_from) {
