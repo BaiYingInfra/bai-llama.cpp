@@ -8,11 +8,15 @@
 static const bool baiinf_parity_reduction = []() {
     const char * value = std::getenv("BAIINF_PARITY_REDUCTION");
 #if defined(__linux__) && defined(GGML_USE_HIP)
-    if (!value) { return true; }
+    const bool default_val = true;
+#else
+    const bool default_val = false;
 #endif
-    if (!value || std::strcmp(value, "0") == 0) { return false; }
+    if (!value || value[0] == '\0') { return default_val; }
+    if (std::strcmp(value, "0") == 0) { return false; }
     if (std::strcmp(value, "1") == 0) { return true; }
-    GGML_ABORT("BAIINF_PARITY_REDUCTION must be 0 or 1, got '%s'", value);
+    GGML_LOG_WARN("BAIINF_PARITY_REDUCTION must be 0 or 1, got '%s'; using default %d\n", value, (int) default_val);
+    return default_val;
 }();
 
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32

@@ -346,9 +346,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                     sum = __fadd_rn(sum, v);
                 }
                 wt_sum = max(sum, clamp_val) + config.norm_bias;
-                for (int i = 0; i < experts_per_thread; i++) {
-                    output_weights[i] = output_weights[i] / wt_sum;
-                }
+                output_weights[0] = __fdiv_rn(output_weights[0], wt_sum);
             } else {
                 wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
                 wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;

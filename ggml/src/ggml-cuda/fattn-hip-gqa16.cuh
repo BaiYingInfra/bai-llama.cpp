@@ -3,6 +3,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "fattn-common.cuh"
 
 #include <cfloat>
@@ -82,10 +83,10 @@ static __global__ void flash_attn_hip_gqa16_dual_head_wmma(
         return;
     }
 
-    // 16 KiB XOR-swizzled KV staging + NQ*8 KiB FP16 Q staging + tiny mask staging.
+    // 16 KiB XOR-swizzled KV staging + NQ*8 KiB FP16 Q staging (exact 32 KiB for NQ==2).
+    // Mask is read directly into wave registers (1 lane per key), avoiding LDS overhead and NaN/Inf leaks.
     __shared__ uint4 s_kv[2][TILE_K][16];
     __shared__ uint4 s_q[NQ][32][16];
-    __shared__ float s_mask[HAS_MASK ? NQ : 1][HAS_MASK ? TILE_K : 1];
 
     // Cooperatively load & scale Q into LDS as FP16 (handles arbitrary s01, s02).
     for (int idx = tid; idx < NQ * 32 * 16; idx += NTHREADS) {
@@ -132,11 +133,18 @@ static __global__ void flash_attn_hip_gqa16_dual_head_wmma(
             const int row = r0 + ld_tok0;
             s_kv[ld_h][row][ld_col ^ (row & 7)] = K_u4[(size_t)(t0 + row) * 32 + ld_u4];
         }
+        uint32_t vis_mask = 0xFFFFFFFFu;
+        float    m_lane   = 0.0f;
+        bool     has_bias = false;
         if constexpr (HAS_MASK) {
-            for (int m_idx = tid; m_idx < NQ * TILE_K; m_idx += NTHREADS) {
-                const int mq = m_idx / TILE_K;
-                const int mt = m_idx % TILE_K;
-                s_mask[mq][mt] = __half2float(mask[(size_t)mq * s31 + t0 + mt]);
+            if (active_warp) {
+                const uint16_t mv = *reinterpret_cast<const uint16_t *>(mask + (size_t)q_idx * s31 + t0 + lane);
+                const bool see = (mv != 0xFC00u); // -inf marks masked keys
+                if (see) {
+                    m_lane = __half2float(mask[(size_t)q_idx * s31 + t0 + lane]);
+                }
+                vis_mask = (uint32_t) ggml_cuda_ballot(see);
+                has_bias = __any(m_lane != 0.0f);
             }
         }
         __syncthreads();
@@ -180,14 +188,28 @@ static __global__ void flash_attn_hip_gqa16_dual_head_wmma(
 #pragma unroll
             for (int it = 0; it < NT_W; ++it) {
                 const int base_t = (NQ == 1 ? sub_tok * 16 : it * 16);
+                if constexpr (HAS_MASK) {
+                    const uint32_t sub = (vis_mask >> base_t) & 0xFFFFu;
+                    if (sub == 0xFFFFu && !has_bias) {
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    float val = KQ[it][r];
-                    if constexpr (HAS_MASK) {
-                        val += s_mask[q_idx][base_t + 2 * r + half_w];
+                        for (int r = 0; r < 8; ++r) {
+                            new_max = fmaxf(new_max, KQ[it][r]);
+                        }
+                    } else {
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            const int key_in_16 = 2 * r + half_w;
+                            const float b = __shfl(m_lane, base_t + key_in_16, 32);
+                            const float val = ((sub >> key_in_16) & 1u) ? (KQ[it][r] + b) : -INFINITY;
+                            KQ[it][r] = val;
+                            new_max = fmaxf(new_max, val);
+                        }
                     }
-                    KQ[it][r] = val;
-                    new_max = fmaxf(new_max, val);
+                } else {
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        new_max = fmaxf(new_max, KQ[it][r]);
+                    }
                 }
             }
             new_max = fmaxf(new_max, __shfl_xor(new_max, 16, 32));
@@ -253,6 +275,12 @@ static __global__ void flash_attn_hip_gqa16_dual_head_wmma(
 #pragma unroll
             for (int it = 0; it < NT_W; ++it) {
                 const int base_t = (NQ == 1 ? sub_tok * 16 : it * 16);
+                const uint32_t sub = HAS_MASK ? ((vis_mask >> base_t) & 0xFFFFu) : 0xFFFFu;
+                if constexpr (HAS_MASK) {
+                    if (sub == 0u) {
+                        continue;
+                    }
+                }
 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
                     const int col_u4 = c * 2 + (lane16 >> 3);
@@ -260,6 +288,12 @@ static __global__ void flash_attn_hip_gqa16_dual_head_wmma(
                     halfx16_t v_frag;
 #pragma unroll
                     for (int k = 0; k < 16; ++k) {
+                        if constexpr (HAS_MASK) {
+                            if (sub != 0xFFFFu && !((sub >> k) & 1u)) {
+                                v_frag[k] = (_Float16) 0.0f;
+                                continue;
+                            }
+                        }
                         const int row = base_t + k;
                         const _Float16 * vp = reinterpret_cast<const _Float16 *>(&s_kv[kv_h][row][col_u4 ^ (row & 7)]);
                         v_frag[k] = vp[sub_h];
@@ -393,7 +427,7 @@ static bool ggml_cuda_flash_attn_hip_gqa16_dual_head_supported(const int cc, con
     if (Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || dst->ne[0] != 128) {
         return false;
     }
-    if (Q->ne[2] != 32 || K->ne[2] != 2 || V->ne[2] != 2) {
+    if (Q->ne[2] != 32 || K->ne[2] != 2 || V->ne[2] != 2 || V->ne[1] != K->ne[1]) {
         return false;
     }
     if (Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || dst->ne[3] != 1) {
@@ -423,7 +457,7 @@ static bool ggml_cuda_flash_attn_hip_gqa16_dual_head_supported(const int cc, con
     if (Q->nb[0] != sizeof(float) || (Q->nb[1] % 16) != 0 || (Q->nb[2] % 16) != 0) {
         return false;
     }
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(half) ||
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(half) || (mask->nb[1] % sizeof(half)) != 0 ||
                  mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
         return false;
     }

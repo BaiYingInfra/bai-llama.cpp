@@ -4835,6 +4835,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         // MiniCPM5 MoE weighted reduction (k = 16 active experts)
         test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q4_K, GGML_TYPE_F32, 160, 16, false, 512, bs, 2048, 1, true));
     }
+    // MiniCPM5 MoE large batch (ncols_opt = 103 -> J=112 fused SwiGLU + J32/J80 tail-column skip on gfx1151)
+    test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q4_K, GGML_TYPE_F32, 160, 16, false, 512, 1024, 2048, 1, true));
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));

@@ -17,10 +17,10 @@
 // Fragments are read in groups of P3_PF ahead of their WMMAs with a scheduling barrier between groups, otherwise the
 // compiler hoists all reads next to Q (64 VGPRs) and O (64) and spills.
 // The next tile's quants are loaded into registers before the current tile's math, so the loads overlap it.
-// The mask is the packed f16 one, of which only -inf or not is read.
+// The mask is the packed f16 mask: -inf marks masked keys, finite values are added as attention biases.
 //
-// Decode and verify batches (1..8 tokens) take the same kernel with 4 tokens per block and the keys split into parts, one block
-// per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
+// Decode and verify batches (1..8 tokens) take the same kernel with 4 or 8 tokens per block and the keys split into parts
+// when stream concurrency is low; flash_attn_combine_results adds the parts up.
 
 #include "fattn-prefill-rdna3.cuh"
 #include "fattn-common.cuh"
@@ -31,24 +31,23 @@
 #include <algorithm>
 #include <cstdint>
 
-// prefill-only port: decode/verify stay on the existing path; no combine_results dependency.
+#if defined(GGML_USE_HIP)
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+#if defined(AMD_WMMA_256B_AVAILABLE)
 #define P3_RDNA3 1
 #else
 #define P3_RDNA3 0
 #endif
 
-static constexpr int P3_D    = 128;
-static constexpr int P3_GQA  = 16;
-static constexpr int P3_TILE = 32;          // keys per staged tile: a lane per key for the mask
-static constexpr int P3_KSTR = P3_D + 8;    // sK row stride (halves)
-static constexpr int P3_VSTR = P3_TILE + 8; // sV row stride (halves)
-static constexpr int P3_PF   = 2;           // fragments read ahead of their WMMAs
-static constexpr int P3_ND   = P3_D / 16;   // WMMA steps over the head dimension
-static constexpr int P3_MAXQ_DEC = 8;       // widest decode / verify batch
-static constexpr int P3_MAX_PARTS = 144;    // key parts of a decode batch: two rounds of blocks on 48 WGPs
-static constexpr int P3_MINQ = 192;         // below this the generic kernel is as fast or faster (crossover ~110)
+static constexpr int P3_D        = 128;
+static constexpr int P3_GQA      = 16;
+static constexpr int P3_TILE     = 32;          // keys per staged tile: a lane per key for the mask
+static constexpr int P3_KSTR     = P3_D + 8;    // sK row stride (halves)
+static constexpr int P3_VSTR     = P3_TILE + 8; // sV row stride (halves)
+static constexpr int P3_PF       = 2;           // fragments read ahead of their WMMAs
+static constexpr int P3_ND       = P3_D / 16;   // WMMA steps over the head dimension
+static constexpr int P3_MAXQ_DEC = 8;           // widest decode / verify batch
+static constexpr int P3_MINQ     = 192;         // below this the generic kernel is as fast or faster (crossover ~110)
 
 #if P3_RDNA3
 typedef _Float16 p3_half2  __attribute__((ext_vector_type(2)));
@@ -176,13 +175,12 @@ static __device__ __forceinline__ void p3_store(const p3_raw<NT> & r, const int 
 // K + k * k_nb1 + g * k_nb2 (bytes). n_kv is a multiple of P3_TILE. blockIdx.z is stream * n_parts + part.
 // !SPLIT: n_parts = 1, dst f32 [n_stream][n_q][n_heads][P3_D]. Otherwise dst gets the unnormalized sums [n_stream][n_q][n_heads][part][P3_D]
 // and meta their maximum logit and sum of weights, the input of flash_attn_combine_results.
-template <int NW, int WAVES_PER_EU, bool PACKED, bool SPLIT>
+template <int NW, int WAVES_PER_EU, bool SPLIT>
 __launch_bounds__(NW * 32, WAVES_PER_EU)
 static __global__ void p3_attn(
         const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2, const int64_t q_nb3,
         const char * __restrict__ K, const int64_t k_nb1, const int64_t k_nb2, const int64_t k_nb3,
         const char * __restrict__ V, const int64_t v_nb1, const int64_t v_nb2, const int64_t v_nb3,
-        const int * __restrict__ cell_pos, const int * __restrict__ tok_lo, const int * __restrict__ tok_hi,
         const char * __restrict__ mask, const int64_t m_nb1, const int64_t m_nb3,
         float * __restrict__ dst, float2 * __restrict__ meta, const int n_parts_split,
         const int n_q, const int n_kv, const int n_heads, const float scale) {
@@ -203,21 +201,14 @@ static __global__ void p3_attn(
 
     const int n_parts = SPLIT ? n_parts_split : 1;
     const int part    = SPLIT ? blockIdx.z % n_parts : 0;
-    const int stream  = PACKED ? blockIdx.z / n_parts : 0; // the derived mask describes one stream
+    const int stream  = blockIdx.z / n_parts;
     // tiles are dealt out in turn, so the part of a key (and with it the rounding) does not change when n_kv grows
     const int kv_beg  = part * P3_TILE;
     const int kv_step = n_parts * P3_TILE;
 
     const char * Kh = K + (int64_t) stream * k_nb3 + (int64_t) kvh * k_nb2;
     const char * Vh = V + (int64_t) stream * v_nb3 + (int64_t) kvh * v_nb2;
-    int lo = 1, hi = -1;
-    if constexpr (!PACKED) {
-        if (live) {
-            lo = tok_lo[qtok];
-            hi = tok_hi[qtok];
-        }
-    }
-    const uint16_t * mrow = PACKED ? (const uint16_t *) (mask + (int64_t) stream * m_nb3 + (int64_t) (live ? qtok : 0) * m_nb1) : nullptr;
+    const uint16_t * mrow = (const uint16_t *) (mask + (int64_t) stream * m_nb3 + (int64_t) (live ? qtok : 0) * m_nb1);
 
     p3_raw<NT> raw;
     p3_load<NT>(raw, tid, Kh + (int64_t) kv_beg * k_nb1, k_nb1, Vh + (int64_t) kv_beg * v_nb1, v_nb1);
@@ -252,17 +243,11 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
         const char * Vt = Vh + (int64_t) kv0 * v_nb1;
         p3_store<NT>(raw, tid, Kt, k_nb1, Vt, v_nb1, sK, sV);
         // the keys of the tile this wave's token sees
-        bool see;
         float mbias = 0.0f; // log2-unit finite mask bias of this lane's key (packed f16 mask)
-        if constexpr (PACKED) {
-            const uint16_t mv = mrow[kv0 + lane];
-            see = live && mv != 0xFC00u; // -inf
-            if (see) {
-                mbias = (float) (*reinterpret_cast<const _Float16 *>(&mv)) * 1.4426950408889634f;
-            }
-        } else {
-            const int pos = cell_pos[kv0 + lane];
-            see = pos >= lo && pos <= hi;
+        const uint16_t mv = mrow[kv0 + lane];
+        const bool see = live && mv != 0xFC00u; // -inf
+        if (see) {
+            mbias = (float) (*reinterpret_cast<const _Float16 *>(&mv)) * 1.4426950408889634f;
         }
         const uint32_t vis = (uint32_t) ggml_cuda_ballot(see);
         const bool has_bias = __any(mbias != 0.0f); // wave-uniform: any key in this tile carries a finite mask bias
@@ -398,22 +383,39 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, q_nb3, K, k_nb1, k_nb2, k_nb3, V, v_nb1, v_nb2, v_nb3, cell_pos, tok_lo, tok_hi, mask, m_nb1,
+    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, q_nb3, K, k_nb1, k_nb2, k_nb3, V, v_nb1, v_nb2, v_nb3, mask, m_nb1,
         m_nb3, dst, meta, n_parts_split, n_q, n_kv, n_heads, scale);
     NO_DEVICE_CODE;
 #endif // P3_RDNA3
 }
 
+static bool p3_tensor_aligned(const ggml_tensor * t, const size_t align) {
+    if (t->data != nullptr) {
+        return (uintptr_t) t->data % align == 0;
+    }
+    // Graph-allocation phase (data == nullptr): verify buffer alignment and all view offsets
+    // so get_alloc_size() and runtime dispatch never disagree.
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        if (cur->view_offs % align != 0) {
+            return false;
+        }
+        if (cur->buffer != nullptr && ggml_backend_buffer_get_alignment(cur->buffer) % align != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml_tensor * dst) {
-    static const bool enabled = [] {
+    static const bool prefill_enabled = [] {
         const char * e = getenv("GGML_CUDA_PP_ATTN_RDNA3");
         return e == nullptr || atoi(e) != 0;
     }();
-    static const bool decode = [] {
+    static const bool decode_enabled = [] {
         const char * e = getenv("GGML_CUDA_DEC_ATTN_RDNA3");
         return e == nullptr || atoi(e) != 0;
     }();
-    if (!enabled || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) {
+    if ((!prefill_enabled && !decode_enabled) || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) {
         return false;
     }
 
@@ -421,23 +423,14 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml
     const ggml_tensor * K        = dst->src[1];
     const ggml_tensor * V        = dst->src[2];
     const ggml_tensor * mask     = dst->src[3];
-    const ggml_tensor * cell_pos = nullptr;
-    const ggml_tensor * tok_lo   = nullptr;
-    const ggml_tensor * tok_hi   = nullptr;
-    const bool          derived  = cell_pos != nullptr;
     const int64_t       n_stream = Q->ne[3];
-    if (derived) {
-        if (tok_lo == nullptr || tok_hi == nullptr || n_stream != 1 || cell_pos->ne[0] < K->ne[1] ||
-            tok_lo->ne[0] != Q->ne[1] || tok_hi->ne[0] != Q->ne[1]) {
-            return false;
-        }
-    } else if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] ||
+    if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] ||
             mask->ne[2] != 1 || mask->ne[3] != n_stream || mask->nb[0] != sizeof(uint16_t)) {
         return false;
     }
     // no sinks, kv rows, bias or other extra inputs
     for (int i = 4; i < GGML_MAX_SRC; ++i) {
-        if (dst->src[i] != nullptr && dst->src[i] != cell_pos && dst->src[i] != tok_lo && dst->src[i] != tok_hi) {
+        if (dst->src[i] != nullptr) {
             return false;
         }
     }
@@ -450,11 +443,15 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml
     if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || dst->type != GGML_TYPE_F32) {
         return false;
     }
+    if (Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(block_q8_0) || V->nb[0] != sizeof(block_q8_0)) {
+        return false;
+    }
     if (Q->ne[0] != P3_D || K->ne[0] != P3_D || V->ne[0] != P3_D || K->ne[2] == 0 || Q->ne[2] != P3_GQA * K->ne[2] ||
         V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] || K->ne[3] != n_stream || V->ne[3] != n_stream) {
         return false;
     }
-    if (!(Q->ne[1] >= P3_MINQ || (decode && Q->ne[1] <= P3_MAXQ_DEC && K->ne[1] >= 2 * P3_TILE))) {
+    if (!((prefill_enabled && Q->ne[1] >= P3_MINQ) ||
+          (decode_enabled && Q->ne[1] >= 1 && Q->ne[1] <= P3_MAXQ_DEC && K->ne[1] >= 2 * P3_TILE))) {
         return false;
     }
     if (K->ne[1] == 0 || K->ne[1] % P3_TILE != 0 || K->ne[1] > INT32_MAX / 2 || Q->ne[1] > INT32_MAX / 2) {
@@ -463,39 +460,32 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml
     if (!ggml_is_contiguous(dst) || dst->ne[0] != P3_D || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] || dst->ne[3] != n_stream) {
         return false;
     }
-    // float4 loads of Q; 2-byte aligned loads of the q8_0 rows
-    return (uintptr_t) Q->data % 16 == 0 && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
-        (uintptr_t) K->data % 2 == 0 && K->nb[1] % 2 == 0 && K->nb[2] % 2 == 0 &&
-        (uintptr_t) V->data % 2 == 0 && V->nb[1] % 2 == 0 && V->nb[2] % 2 == 0 &&
+    // float4 loads of Q; 2-byte aligned loads of q8_0 K/V rows and packed f16 mask
+    return p3_tensor_aligned(Q, 16) && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
+        p3_tensor_aligned(K, 2) && K->nb[1] % 2 == 0 && K->nb[2] % 2 == 0 && K->nb[3] % 2 == 0 &&
+        p3_tensor_aligned(V, 2) && V->nb[1] % 2 == 0 && V->nb[2] % 2 == 0 && V->nb[3] % 2 == 0 &&
+        p3_tensor_aligned(mask, 2) && mask->nb[1] % 2 == 0 && mask->nb[3] % 2 == 0 &&
         K->nb[1] * P3_TILE <= INT32_MAX && V->nb[1] * P3_TILE <= INT32_MAX;
 }
 
 template <int NW, int WAVES_PER_EU, bool SPLIT>
 static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts) {
-    const ggml_tensor * Q        = dst->src[0];
-    const ggml_tensor * K        = dst->src[1];
-    const ggml_tensor * V        = dst->src[2];
-    const ggml_tensor * mask     = dst->src[3];
-    const ggml_tensor * cell_pos = nullptr;
-    const ggml_tensor * tok_lo   = nullptr;
-    const ggml_tensor * tok_hi   = nullptr;
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
 
     float scale = 1.0f;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
 
     const int  n_q = (int) Q->ne[1];
     const dim3 grid((unsigned) ((n_q + NW - 1) / NW), (unsigned) K->ne[2], (unsigned) (n_parts * Q->ne[3]));
-    const auto launch = [&](const auto kernel) {
-        kernel<<<grid, NW * 32, 0, ctx.stream()>>>(
-            (const char *) Q->data, Q->nb[1], Q->nb[2], Q->nb[3], (const char *) K->data, K->nb[1], K->nb[2], K->nb[3],
-            (const char *) V->data, V->nb[1], V->nb[2], V->nb[3],
-            cell_pos ? (const int *) cell_pos->data : nullptr, cell_pos ? (const int *) tok_lo->data : nullptr,
-            cell_pos ? (const int *) tok_hi->data : nullptr,
-            cell_pos ? nullptr : (const char *) mask->data, cell_pos ? 0 : mask->nb[1], cell_pos ? 0 : mask->nb[3],
-            out, meta, n_parts, n_q, (int) K->ne[1], (int) Q->ne[2], scale);
-        CUDA_CHECK(cudaGetLastError());
-    };
-    launch(p3_attn<NW, WAVES_PER_EU, true, SPLIT>);
+    p3_attn<NW, WAVES_PER_EU, SPLIT><<<grid, NW * 32, 0, ctx.stream()>>>(
+        (const char *) Q->data, Q->nb[1], Q->nb[2], Q->nb[3], (const char *) K->data, K->nb[1], K->nb[2], K->nb[3],
+        (const char *) V->data, V->nb[1], V->nb[2], V->nb[3],
+        (const char *) mask->data, mask->nb[1], mask->nb[3],
+        out, meta, n_parts, n_q, (int) K->ne[1], (int) Q->ne[2], scale);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Decode/verify (1..8 tokens): keys split into parts, one block per part/KV head/NW tokens; the generic combine kernel
@@ -526,7 +516,7 @@ static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         p3_launch<8, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts);
     }
 
-    const dim3 grid_combine((unsigned) dst->ne[1], (unsigned) dst->ne[2], (unsigned) dst->ne[3]);
+    const dim3 grid_combine((unsigned) dst->src[0]->ne[1], (unsigned) dst->src[0]->ne[2], (unsigned) dst->src[0]->ne[3]);
     const dim3 block_combine(P3_D, 1, 1);
     const size_t shmem_combine = (size_t) n_parts * sizeof(float2);
     const ggml_cuda_kernel_launch_params lp_combine(grid_combine, block_combine, shmem_combine, ctx.stream());
@@ -547,3 +537,5 @@ void ggml_cuda_flash_attn_ext_prefill_rdna3(ggml_backend_cuda_context & ctx, ggm
         p3_launch<8, 6, false>(ctx, dst, (float *) dst->data, nullptr, 1);
     }
 }
+
+#endif // defined(GGML_USE_HIP)

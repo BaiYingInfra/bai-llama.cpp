@@ -470,6 +470,48 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// Masked KV slots filled with NaN/Inf must not pollute output (verifies NaN/Inf masking on GQA16 F16/Q8_0 paths).
+struct test_flash_attn_ext_masked_nan : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",masked_nan=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        const int64_t valid_kv = std::min<int64_t>(kv / 2, 128);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> mdata(ggml_nelements(m));
+        for (int64_t q = 0; q < nb; ++q) {
+            for (int64_t k = 0; k < kv; ++k) {
+                const bool all_masked_row = (nb >= 3) && (q == nb - 1);
+                const bool visible = !all_masked_row && (k < valid_kv);
+                const float val = visible ? (q == 1 ? 0.25f * ((k % 5) - 2) : 0.0f) : -INFINITY;
+                mdata[q * kv + k] = ggml_fp32_to_fp16(val);
+            }
+        }
+        ggml_backend_tensor_set(m, mdata.data(), 0, mdata.size() * sizeof(ggml_fp16_t));
+
+        if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && permute == std::array<int32_t, 4>{0, 2, 1, 3}) {
+            const ggml_fp16_t nan_h = 0x7E00u;
+            const ggml_fp16_t inf_h = 0x7C00u;
+            for (const char * name : {"k", "v"}) {
+                ggml_tensor * t = ggml_get_tensor(ctx, name);
+                ggml_tensor * base = t->view_src ? t->view_src : t;
+                std::vector<ggml_fp16_t> buf(ggml_nelements(base));
+                ggml_backend_tensor_get(base, buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+                const int64_t row_elems = base->ne[0] * base->ne[1];
+                for (int64_t k = valid_kv; k < kv; ++k) {
+                    const ggml_fp16_t poison = (k & 1) ? nan_h : inf_h;
+                    std::fill(buf.begin() + k * row_elems, buf.begin() + (k + 1) * row_elems, poison);
+                }
+                ggml_backend_tensor_set(base, buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+            }
+        }
+    }
+};
+
 struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t n_swa;
     const int64_t pos_shift;
@@ -1567,20 +1609,41 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 9216, 55, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
 
     // GQA16 decode & speculative verify (nb = 1..4), interleaved 2-head F16 KV layout (MiniCPM5).
+    // kv_view = false is required so K/V keep exact contiguous interleaved nb[1]=512, nb[2]=256 and hit dual-head WMMA.
     for (int kv : { 16128, 16384, 16640 }) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 1, true, false, 0, 0,
-                                                        GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+                                                        GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
     }
     for (int nb : { 1, 2, 3, 4 }) {
         for (bool mask : { false, true }) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nb, mask, false, 0, 0,
-                                                            GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+                                                            GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
         }
     }
     for (int nb : { 2, 4 }) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, nb, true, false, 0, 0,
-                                                        GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+                                                        GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
     }
+    // Masked NaN/Inf K/V slots + finite mask bias + all-masked row for GQA16 F16 (dual-head NQ=2/3) and Q8_0 (p3_decode).
+    for (int nb : { 2, 3 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_masked_nan(128, 128, 2, {16, 1}, 4096, nb, true, false, 0, 0,
+                                                                   GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_masked_nan(128, 128, 2, {16, 1}, 256, 5, true, false, 0, 0,
+                                                               GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    // GQA16 Q8_0 prefill (NW=12 nb=192, NW=8 nb=1200) and decode/verify (NW=8 nb=5/8, multi-stream split-K & direct-write).
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 256, 192, true, false, 0, 0,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 256, 1200, true, false, 0, 0,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    for (int nb : { 5, 8 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 256, nb, true, false, 0, 0,
+                                                        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 4}, 256, 5, true, false, 0, 0,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 100}, 64, 1, true, false, 0, 0,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
 
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
