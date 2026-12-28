@@ -1112,6 +1112,9 @@ protected:
                     // default 16 retains the BOS/system anchor and recovers mid-range draft acceptance;
                     // 16 tokens capture the full benefit, 0 disables sinks
                     draft_n_sink = env_sink ? std::atoi(env_sink) : 16;
+                    if (draft_n_sink < 0) {
+                        draft_n_sink = 0;
+                    }
                     if (draft_n_sink > 0) {
                         draft_n_sink = std::min(draft_n_sink, draft_kv_window);
                         draft_evicted_until.assign(n_seq, 0);
@@ -1284,6 +1287,30 @@ public:
                 continue;
             }
 
+            const auto evict_draft_sinks = [&](const llama_pos keep_from, const bool preserve_tail_pos) {
+                const llama_pos p_last = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p_last < 0) {
+                    draft_evicted_until[seq_id] = 0;
+                    return;
+                }
+                if (draft_evicted_until[seq_id] > p_last + 1) {
+                    draft_evicted_until[seq_id] = 0;
+                }
+                if (keep_from <= draft_n_sink || keep_from - draft_evicted_until[seq_id] < 512) {
+                    return;
+                }
+                llama_pos evict_to = keep_from;
+                if (preserve_tail_pos) {
+                    // llama_batch_allocr requires the next batch to start at seq_pos_max + 1 when the
+                    // draft KV is non-empty, so never delete the current tail position before injecting.
+                    evict_to = std::min(evict_to, p_last);
+                }
+                if (evict_to > draft_n_sink && evict_to > draft_evicted_until[seq_id]) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, draft_n_sink, evict_to);
+                    draft_evicted_until[seq_id] = evict_to;
+                }
+            };
+
             int32_t start_offset = 0;
             if (swa_bound > 0) {
                 const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
@@ -1299,36 +1326,43 @@ public:
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                     }
                 }
-            } else if (draft_kv_window > 0) {
+            } else if (draft_kv_window > 0 && draft_n_sink == 0) {
                 const llama_pos pos_max   = batch_in.tokens[i_batch_end[seq_id]].pos[0];
                 const llama_pos keep_from = pos_max - draft_kv_window + 1;
                 if (keep_from > 0) {
-                    if (draft_n_sink > 0) {
-                        // Attention sinks: keep [0, n_sink), evict [n_sink, keep_from) in >=512-token chunks.
-                        // keep_from grows monotonically within a sequence; a smaller value means the draft KV
-                        // was cleared for a new request, so drop the stale eviction watermark.
-                        if (draft_evicted_until[seq_id] > keep_from) {
-                            draft_evicted_until[seq_id] = 0;
-                        }
-                        if (keep_from - draft_evicted_until[seq_id] >= 512) {
-                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, draft_n_sink, keep_from);
-                            draft_evicted_until[seq_id] = keep_from;
-                        }
-                    } else {
-                        const llama_pos p_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
-                        // Evict in >=512-token chunks so draft KV cells stay compact without per-token churn.
-                        if (p_min >= 0 && p_min + 512 <= keep_from) {
-                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, 0, keep_from);
-                        }
+                    const llama_pos p_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
+                    // Evict in >=512-token chunks so draft KV cells stay compact without per-token churn.
+                    if (p_min >= 0 && p_min + 512 <= keep_from) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, 0, keep_from);
                     }
                     while (start_offset < n_rows &&
                             batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0] < keep_from) {
                         ++start_offset;
                     }
+                    if (start_offset > 0 && start_offset < n_rows) {
+                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        if (p_last >= 0 && p_first != p_last + 1) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        }
+                    }
                 }
             }
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                llama_pos chunk_keep_from = 0;
+                if (draft_kv_window > 0 && draft_n_sink > 0) {
+                    // Process chunk-by-chunk so attention sinks [0, draft_n_sink) are always retained and
+                    // consecutive KV positions (Y == X + 1) hold even when n_batch > draft_kv_window.
+                    const llama_pos chunk_pos_first = batch_in.tokens[i_batch_beg[seq_id] + offset].pos[0];
+                    const llama_pos chunk_pos_max   = batch_in.tokens[i_batch_beg[seq_id] + offset + n_chunk - 1].pos[0];
+                    chunk_keep_from = chunk_pos_max - draft_kv_window + 1;
+                    if (chunk_pos_first == 0 || chunk_keep_from <= 0 || draft_evicted_until[seq_id] > chunk_keep_from) {
+                        draft_evicted_until[seq_id] = 0;
+                    }
+                    evict_draft_sinks(chunk_keep_from, /*preserve_tail_pos =*/ true);
+                }
 
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
@@ -1347,6 +1381,9 @@ public:
                         return false;
                     }
                     store_context_features(seq_id, n_chunk);
+                    if (draft_kv_window > 0 && draft_n_sink > 0) {
+                        evict_draft_sinks(chunk_keep_from, /*preserve_tail_pos =*/ false);
+                    }
                     continue;
                 }
 
@@ -1378,6 +1415,9 @@ public:
                     return false;
                 }
                 store_context_features(seq_id, n_chunk);
+                if (draft_kv_window > 0 && draft_n_sink > 0) {
+                    evict_draft_sinks(chunk_keep_from, /*preserve_tail_pos =*/ false);
+                }
             }
         }
 
